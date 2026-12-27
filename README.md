@@ -40,6 +40,55 @@ Adding additional amplifiers is fairly trivial providing it uses either stepped 
 
 Even if a particular API isn't the current active mode for control purposes it can still be consumed for state. For example, providing MQTT is configured and enabled it will still publish events such as band/frequency and PTT changes. This allows the current state to be easily consumed by other MQTT compatible software. Similarly for REST, you can always `GET /state` to find out the current PTT state.
 
+# MQTT API
+
+The controller uses a single topic namespace rooted at `xpa125b/`.
+
+## MQTT connection and config
+
+MQTT can be configured either:
+
++ In firmware config values (`mqtt_enabled`, `mqttserver`, `mqttuser`, `mqttpass`), or
++ From the web UI (MQTT section), which persists values to LittleFS config.
+
+Default MQTT broker port is `1883`.
+
+## Topics published by controller
+
+The controller publishes state updates to:
+
++ `xpa125b/state`
++ `xpa125b/band`
++ `xpa125b/frequency`
++ `xpa125b/mode`
++ `xpa125b/rigmode`
++ `xpa125b/hybrid`
++ `xpa125b/txtime`
++ `xpa125b/txblocktimer`
+
+## Topics consumed by controller
+
+The controller subscribes to `xpa125b/#` and reacts to these command topics:
+
++ `xpa125b/setband` (payload: band number, e.g. `20`)
++ `xpa125b/setfreq` (payload: frequency in Hz, e.g. `14074000`)
++ `xpa125b/setstate` (payload: `tx` or `rx`)
++ `xpa125b/setmode` (payload: mode string such as `rigctl`, `mqtt`, `http`, `none`)
++ `xpa125b/sethybrid` (payload: `true` or `false`)
++ `xpa125b/setrigmode` (payload: rig mode string, e.g. `USB`)
++ `xpa125b/setrigctlfreq` (payload: frequency in Hz)
++ `xpa125b/setrigctlmode` (payload: mode string)
++ `xpa125b/setrigctlptt` (payload: `1` or `0`)
+
+## Behavior notes
+
+Some MQTT commands are mode-gated:
+
++ `setband`, `setfreq`, `setrigmode` are applied when controller mode is `mqtt`.
++ `setrigctlfreq`, `setrigctlmode`, `setrigctlptt` are applied when mode is `rigctl`.
++ `setstate` is applied when mode is `mqtt` and `hybrid` is `false`.
++ `setmode` and `sethybrid` are accepted regardless of current mode.
+
 # Use Cases
 
 This project has grown arms and legs and is now a powerful tool way beyond its initial intended use. The most useful feature is providing multiple APIs on top of rigctl to allow integration into almost any custom software.
@@ -70,7 +119,68 @@ Total cost of parts for this project is under £30/$40
 
 # Build
 
-In Arduino IDE:
+PlatformIO is the primary and recommended build workflow for this project.
+
+## PlatformIO (ESP32-S3 WROOM profile)
+
+This repository now includes `platformio.ini` with a default ESP32 environment named `az-delivery-devkit-v4`.
+
+It targets:
+
++ Platform: `espressif32`
++ Board profile: `az-delivery-devkit-v4`
++ Framework: `arduino`
+
+From the project root:
+
+1. Build:
+  - `pio run -e az-delivery-devkit-v4`
+2. Upload firmware:
+  - `pio run -e az-delivery-devkit-v4 -t upload`
+3. Upload LittleFS image:
+  - `pio run -e az-delivery-devkit-v4 -t uploadfs`
+4. Open serial monitor:
+  - `pio device monitor -b 115200`
+
+Web UI assets are kept in `web/` and the filesystem copy lives in `data/web/`.
+
+ESP32 OTA update page (async server):
+
++ URL: `http://<device-ip>:8080/update`
++ Credentials: from build flags `OTA_USER` / `OTA_PASSWORD`
+
+Notes:
+
++ The original `d1_mini` (ESP8266) build environment is still available in `platformio.ini`.
++ Project source now uses standard PlatformIO layout: `src/main.cpp` with declarations in `include/controller.h`.
+
+### ESP32 default pin map
+
+The ESP32 build now uses explicit GPIO numbers (not `D1`..`D8`) for safer boot/runtime behavior.
+
++ PTT output: `GPIO27`
++ Band/DAC output: `GPIO25`
++ PTT detect input: `GPIO34`
++ Yaesu 817/818 analog band input (`A0` equivalent): `GPIO34`
+
+Serial-related defaults on ESP32:
+
++ HC-05 UART: TX `GPIO16`, RX `GPIO17`
++ MAX3232 UART: TX `GPIO22`, RX `GPIO23`
++ Hermes UART: TX `GPIO22`, RX `GPIO23`
+
+Band-data inputs on ESP32 (`yaesu` / `sunsdr` modes):
+
++ `band_data_1`: `GPIO4`
++ `band_data_2`: `GPIO5`
++ `band_data_3`: `GPIO18`
++ `band_data_4`: `GPIO19`
+
+Important: MAX3232 and Hermes currently share the same UART pins by default, so only one of those interfaces should be used at a time unless you remap pins in code.
+
+## Arduino IDE (legacy/manual workflow)
+
+If you still want to build manually in Arduino IDE:
 
 File > Preferences
 Add the following link to the Additional Boards Manager URLs: http://arduino.esp8266.com/stable/package_esp8266com_index.json and press OK button
@@ -79,9 +189,7 @@ Click Tools > Boards menu > Boards Manager, search for ESP8266 and install ESP82
 
 Tools -> Board -> Board Manager -> Select (LOIN)WEMOS D1 Mini (clone)
 
-You need the following additional libraries: 
-
-ArduinoMqttClient (Arduino)
+You need the following additional libraries:
 
 arduinojson (Benoit Blanchon)
 
@@ -255,11 +363,11 @@ That's it as far as configuration goes. Ensure whatever baud rate you chose is m
 
 # Configuration
 
-The top of the file contains config options which need set first:
+Configuration options are defined near the top of `src/main.cpp` and should be set first:
 
 + `wifi_enabled` - change to true if you want WiFi
-+ `ssid` - your WiFi SSID
-+ `password` - your WiFi password
+
+When `wifi_enabled` is true, WiFi credentials are provisioned via WiFiManager using its default auto-configured captive portal AP (no password set by this project) instead of static SSID/password values in code.
 
 Also set NTP details:
 
@@ -605,8 +713,18 @@ This runs on port 80, same as the web interface.
 + /setrigctlfreq freq=[frequency in Hz] (rigctl only)
 + /setrigctlmode mode=[mode] ('mode' depends on radio - rigctl only)
 + /setrigctlptt ptt=[0|1] (rigctl only)
++ /pulseRelay relay=[0|1|2|3] time=[milliseconds]
   
 Note: When you use `setfreq` the system will translate this into a band automatically. The idea is it makes it a lot easier than having to do the translation yourself.
+
+Note: `/pulseRelay` accepts both `POST` and `GET`.
+
+`/pulseRelay` parameters:
+
++ `relay`: relay index (`0` to `3`)
++ `time`: press duration in milliseconds, defaults to `400`
+
+The web UI uses a fixed `400ms` press time for each relay button press.
 
 # Valid HTTP GET paths for the REST interface:
   
@@ -632,6 +750,8 @@ Note: mDNS should be xpa125b.local
 
 + `curl -s -d 'mode=http' http://xpa125b.local/setmode`
 + `curl -s http://xpa125b.local/txtime`
++ `curl -s -d 'relay=0&time=400' http://xpa125b.local/pulseRelay`
++ `curl -s -d 'relay=3&time=1000' http://xpa125b.local/pulseRelay`
 + `mosquitto_pub -h hostname -u username -P password -t xpa125b/setmode -m http`
 + `mosquitto_sub -h hostname -u username -P password -t xpa125b/txtime`
   

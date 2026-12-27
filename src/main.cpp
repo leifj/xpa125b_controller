@@ -1,5 +1,7 @@
 // *********** START CONFIG ***********
 
+#include "controller.h"
+
 // Serial - baud rate for internal serial port and state if we should use the bluetooth module (hc-05) for normal serial use
 // Must also set hc_05_enabled to true for bluetooth serial mode.
 // Ensure newline is set to 'CR+LF' in the serial software
@@ -7,30 +9,29 @@ int serial_baud = 115200;
 bool use_bluetooth_serial = false;
 
 // WiFi config
-bool wifi_enabled = false;
-const char* ssid = "";
-const char* password = "";
+bool wifi_enabled = true;
 
 // NTP config
 // offset in seconds, update interval in milliseconds
-char* ntp_server = "pool.ntp.org";
+const char* ntp_server = "pool.ntp.org";
 int ntp_offset = 0;
 int ntp_interval = 60000;
 
 // MQTT config
 bool mqtt_enabled = false;
-const char* mqttserver = "";
-const char* mqttuser = "";
-const char* mqttpass = "";
+const size_t MQTT_FIELD_LEN = 128;
+char mqttserver[MQTT_FIELD_LEN] = "";
+char mqttuser[MQTT_FIELD_LEN] = "";
+char mqttpass[MQTT_FIELD_LEN] = "";
 
 // default mode
-String default_mode = "none";
+String default_mode = "mqtt";
 
 // icom interface - either hc_05 or max3232
-char* icom_interface = "hc_05";
+const char* icom_interface = "hc_05";
 
 // always use analog control for PTT
-bool hybrid = false;
+bool hybrid = true;
 
 // TX to RX transition delay in milliseconds
 // Useful for amps which need a delay between RF stopping and the PTT signal to transition
@@ -79,31 +80,144 @@ int rigctl_debug = false;
 int tx_limit = 300; // 300 = 5 mins 
 int tx_block_time = 60; // 60 = 1 minute
 
+// DAC noise reduction
+bool dac_noise_reduction = true; // Enable DAC noise reduction features
+int wifi_noise_delay = 50; // Delay after WiFi operations to let noise settle
+
+// Relay configuration
+int relay_pulse_time = 1500; // Relay pulse time in milliseconds
+bool power_state = false; // Track power on/off state
+
+struct RelayButtonConfig {
+  const char* label;
+};
+
+const RelayButtonConfig relay_button_config[4] = {
+  {"Relay 1"},
+  {"Relay 2"},
+  {"Relay 3"},
+  {"Power"},
+};
+
 // *********** END CONFIG ***********
 
 #include <ArduinoJson.h>
 #include "FS.h"
 #include <LittleFS.h>
+#if defined(ESP32)
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <WiFiUdp.h>
+#include <ESPAsyncWebServer.h>
+#include <ESPAsyncHTTPUpdateServer.h>
+#if !defined(CONFIG_IDF_TARGET_ESP32S3)
+#include <DacESP32.h>
+#define HAS_INTERNAL_DAC 1
+#else
+#define HAS_INTERNAL_DAC 0
+#endif
+#elif defined(ESP8266)
 #include <ESP8266WiFi.h>
-#include <WiFiClient.h>
-#include <NTPClient.h>
 #include <ESP8266WebServer.h>
 #include <ESP8266mDNS.h>
+#include <WiFiUdp.h>
+#else
+#error "Unsupported platform. This sketch currently supports ESP8266 and ESP32."
+#endif
+#include <WiFiClient.h>
+#include <NTPClient.h>
 #include <PubSubClient.h>
 #include <Regexp.h>
 #include <SoftwareSerial.h>
+#include <WiFiManager.h>
 
+#if defined(ESP32)
+WebServer server(80);
+#else
 ESP8266WebServer server(80);
+#endif
 WiFiUDP ntpUDP;
 NTPClient timeClient(ntpUDP, ntp_server, ntp_offset, ntp_interval);
 WiFiClient mqttClient;
 WiFiClient rigctlClient;
 PubSubClient pubsubClient;
+WiFiManager wifiManager;
+bool wifi_attempted_connect = false;
+bool wifi_services_started = false;
+#if defined(ESP32)
+AsyncWebServer otaServer(8080);
+ESPAsyncHTTPUpdateServer otaUpdater;
+bool ota_server_started = false;
+#endif
 
+bool mqttServerConfigured() {
+  return mqttserver[0] != '\0';
+}
+
+#if defined(ESP32)
+#ifndef D1
+#define D1 16
+#endif
+#ifndef D2
+#define D2 17
+#endif
+#ifndef D3
+#define D3 18
+#endif
+#ifndef D4
+#define D4 19
+#endif
+#ifndef D5
+#define D5 21
+#endif
+#ifndef D6
+#define D6 22
+#endif
+#ifndef D7
+#define D7 23
+#endif
+#ifndef D8
+#define D8 25
+#endif
+#ifndef A0
+#define A0 34
+#endif
+#endif
+
+#if defined(ESP8266)
+#define ISR_ATTR ICACHE_RAM_ATTR
+#else
+#define ISR_ATTR IRAM_ATTR
+#endif
+
+#if defined(ESP32)
+int ptt_pin = 27;
+int band_pin = 25;
+int tx_pin = 34;
+#else
 int ptt_pin = D1;
 int band_pin = D2;
 int tx_pin = D3;
+#endif
 int yaesu_band_pin = A0;
+#if defined(ESP32)
+// hc_05 pins
+int hc05_txd_pin = 16;
+int hc05_rxd_pin = 17;
+// max3232 pins
+int max3232_txd_pin = 22;
+int max3232_rxd_pin = 23;
+// Hermes-Lite
+int hermes_txd_pin = 22;
+int hermes_rxd_pin = 23;
+// SunSDR EXT CTRL and Yaesu Band Data - requires level converter 5VDC to 3V3
+// X8 on the SunSDR and 'TX GND' on Yaesu (LINEAR mode) is PTT (no need for level converter)
+int band_data_1 = 4;
+int band_data_2 = 5;
+int band_data_3 = 18;
+int band_data_4 = 19;
+#else
 // hc_05 pins
 int hc05_txd_pin = D4;
 int hc05_rxd_pin = D5;
@@ -119,6 +233,10 @@ int band_data_1 = D5;
 int band_data_2 = D6;
 int band_data_3 = D7;
 int band_data_4 = D8;
+#endif
+
+// Relay pins
+const int relayPins[4] = {16, 17, 18, 19};
 
 String serialValue;
 char serialEOL = '\n';
@@ -134,6 +252,7 @@ int tx_block_seconds = 0;
 int tx_block_seconds_true = 0;
 int tx_block_previous_seconds = 0;
 int yaesu_band_voltage = 0;
+int voltage_value = 0;
 char bt_buffer[32];
 char bt_com = 0;
 unsigned char hr_band = 11;
@@ -173,8 +292,10 @@ String curState = "rx";
 String curBand = "0";
 String curMode = "none";
 String previousMode = "none";
+bool last_mode_result_ok = true;
+String last_mode_result_message = "";
 
-char* elecraft_response;
+const char* elecraft_response;
 int elecraft_value;
 
 char* Topic;
@@ -187,6 +308,68 @@ char ser_buffer[32];
 SoftwareSerial BTserial(hc05_txd_pin, hc05_rxd_pin);
 SoftwareSerial MAX3232(max3232_txd_pin, max3232_rxd_pin);
 SoftwareSerial Hermes(hermes_txd_pin, hermes_rxd_pin);
+
+#if defined(ESP32) && HAS_INTERNAL_DAC
+static const int esp32_dac_output_pin = 25; // DAC_CHAN_0 maps to GPIO25 on ESP32
+DacESP32 bandVoltageDac(DAC_CHAN_0);
+// DAC filtering and stability
+static float current_dac_voltage = 0.0f;
+static float target_dac_voltage = 0.0f;
+static float last_set_dac_voltage = 0.0f;
+static unsigned long last_dac_update = 0;
+static const unsigned long DAC_UPDATE_INTERVAL = 10; // 10ms between updates
+static const float DAC_FILTER_ALPHA = 0.1f; // Low-pass filter coefficient
+// ADC filtering for Yaesu band voltage
+static float filtered_yaesu_voltage = 0.0f;
+static const float ADC_FILTER_ALPHA = 0.05f; // Slower filter for ADC
+#endif
+
+#if defined(ESP32) && HAS_INTERNAL_DAC
+// Filtered DAC output function to reduce noise
+void updateDacVoltage(float target_voltage) {
+  target_dac_voltage = target_voltage;
+  
+  unsigned long now = millis();
+  if (now - last_dac_update >= DAC_UPDATE_INTERVAL) {
+    // Apply low-pass filter to smooth transitions
+    current_dac_voltage = (DAC_FILTER_ALPHA * target_dac_voltage) + 
+                         ((1.0f - DAC_FILTER_ALPHA) * current_dac_voltage);
+    
+    // Only update DAC if change is significant (>1mV)
+    if (abs(current_dac_voltage - last_set_dac_voltage) > 0.001f) {
+      bandVoltageDac.outputVoltage(current_dac_voltage);
+      last_set_dac_voltage = current_dac_voltage;
+    }
+    
+    last_dac_update = now;
+  }
+}
+#endif
+
+// Pulse relay function
+void pulseRelay(int relayIndex, int duration = 0) {
+  if (relayIndex < 0 || relayIndex >= 4) return;
+  if (duration == 0) duration = relay_pulse_time;
+  
+  digitalWrite(relayPins[relayIndex], LOW);
+  delay(duration);
+  digitalWrite(relayPins[relayIndex], HIGH);
+}
+
+// Pulse relay with long press duration
+void pulseRelayAt(int relayIndex, int duration) {
+  if (relayIndex < 0 || relayIndex >= 4) return;
+  pulseRelay(relayIndex, duration);
+}
+
+#if defined(ESP32)
+#ifndef OTA_USER
+#define OTA_USER "ota"
+#endif
+#ifndef OTA_PASSWORD
+#define OTA_PASSWORD "ota"
+#endif
+#endif
 
 bool loadConfig() {
   File configFile = LittleFS.open("/config.json", "r");
@@ -202,8 +385,9 @@ bool loadConfig() {
     return false;
   }
   
-  std::unique_ptr<char[]> buf(new char[size]);
+  std::unique_ptr<char[]> buf(new char[size + 1]);
   configFile.readBytes(buf.get(), size);
+  buf[size] = '\0';
 
   StaticJsonDocument<200> doc;
   auto error = deserializeJson(doc, buf.get());
@@ -213,9 +397,32 @@ bool loadConfig() {
     return false;
   }
 
-  const char* serverName = doc["serverName"];
-  const char* accessToken = doc["accessToken"];
-  const char* testMoo = doc["testMoo"];
+  if (doc.containsKey("mqtt_enabled")) {
+    mqtt_enabled = doc["mqtt_enabled"].as<bool>();
+  }
+
+  if (doc.containsKey("mqtt_server")) {
+    String mqttServerValue = doc["mqtt_server"].as<String>();
+    mqttServerValue.toCharArray(mqttserver, MQTT_FIELD_LEN);
+  }
+
+  if (doc.containsKey("mqtt_user")) {
+    String mqttUserValue = doc["mqtt_user"].as<String>();
+    mqttUserValue.toCharArray(mqttuser, MQTT_FIELD_LEN);
+  }
+
+  if (doc.containsKey("mqtt_pass")) {
+    String mqttPassValue = doc["mqtt_pass"].as<String>();
+    mqttPassValue.toCharArray(mqttpass, MQTT_FIELD_LEN);
+  }
+
+  if (doc.containsKey("relay_pulse_time")) {
+    relay_pulse_time = doc["relay_pulse_time"].as<int>();
+  }
+
+  if (doc.containsKey("power_state")) {
+    power_state = doc["power_state"].as<bool>();
+  }
   
   return true;
 }
@@ -230,10 +437,13 @@ String getConfig() {
 }
 
 bool saveConfig() {
-  StaticJsonDocument<200> doc;
-  doc["serverName"] = "api.example.com";
-  doc["accessToken"] = "128du9as8du12eoue8da98h123ueh9h98";
-  doc["testMoo"] = "blah";
+  StaticJsonDocument<512> doc;
+  doc["mqtt_enabled"] = mqtt_enabled;
+  doc["mqtt_server"] = mqttserver;
+  doc["mqtt_user"] = mqttuser;
+  doc["mqtt_pass"] = mqttpass;
+  doc["relay_pulse_time"] = relay_pulse_time;
+  doc["power_state"] = power_state;
 
   File configFile = LittleFS.open("/config.json", "w");
   if (!configFile) {
@@ -262,7 +472,7 @@ String getValue(String data, char separator, int index)
   return found>index ? data.substring(strIndex[0], strIndex[1]) : "";
 }
 
-void ICACHE_RAM_ATTR handleTX(void) {
+void ISR_ATTR handleTX(void) {
   if ((hybrid == true || mode == "yaesu" || mode == "yaesu817" || mode == "icom" || mode == "sunsdr" || mode == "hermes") && (mode != "none")) {
   rx_state = digitalRead(tx_pin);
   if ((rx_state == LOW) && (serialonly == false)) {
@@ -288,7 +498,7 @@ String getRemoteIP() {
   return server.client().remoteIP().toString();
 }
 
-char* MAX3232serialRead(char term_char) {
+const char* MAX3232serialRead(char term_char) {
  const unsigned int MAX_MESSAGE_LENGTH = 20;
  static char message[MAX_MESSAGE_LENGTH];
  for( int i = 0; i < MAX_MESSAGE_LENGTH;  ++i ) {
@@ -296,11 +506,12 @@ char* MAX3232serialRead(char term_char) {
  }
  int i = 0;
  while (MAX3232.available() == 0) {
-    if (i = max3232_timeout) { 
+    if (i == max3232_timeout) {
       if (max3232_debug == true) {
         serialPrintln("Serial timeout");
       }
-      return("");
+      message[0] = '\0';
+      return message;
     }
     i++;
     delay(1);
@@ -327,9 +538,11 @@ char* MAX3232serialRead(char term_char) {
     }
    }
  }
+ message[0] = '\0';
+ return message;
 }
 
-int get_elecraft_value(char* message) {
+int get_elecraft_value(const char* message) {
   String stringMessage = String(message);
   stringMessage.remove(0, 2);
   return stringMessage.toInt();
@@ -359,10 +572,14 @@ void webServer(bool value) {
 
 void mqttConnect() {
   pubsubClient.setClient(mqttClient);
-  pubsubClient.setServer(mqttserver,1883);
   pubsubClient.setCallback(callback);
+  if (!mqtt_enabled || !mqttServerConfigured()) {
+    return;
+  }
+
+  pubsubClient.setServer(mqttserver,1883);
   // pubsubClient.connected condition here prevents a crash which can happen if already connected
-  if (((mqtt_enabled == true) && (!pubsubClient.connected()) && (WiFi.status() == WL_CONNECTED))) {
+  if ((!pubsubClient.connected()) && (WiFi.status() == WL_CONNECTED)) {
     delay(100); // stops it trying to reconnect as fast as the loop can go
     serialPrintTime();
     serialPrintln("Attempting MQTT connection");
@@ -448,6 +665,11 @@ bool setupAmplifier(String value) {
       serialPrintln("Failed to set amplifier set to hardrock50");
       return false;
     }
+  } else {
+    amplifier = "none";
+    serialPrintTime();
+    serialPrintln("Unknown amplifier type");
+    return false;
   }
 }
 
@@ -595,7 +817,7 @@ bool connectRigctl() {
   }
 }
 
-String sendRigctlCommand(char* command) {
+String sendRigctlCommand(const char* command) {
   
   if (!rigctlClient.connected()) {
       connectRigctl();
@@ -651,8 +873,13 @@ void setRigctlFreq(String frequency) {
 }
 
 void httpSetRigctlFreq(String value) {
-  server.send(200, "text/html; charset=UTF-8", value);
   setRigctlFreq(value);
+  StaticJsonDocument<256> doc;
+  doc["ok"] = true;
+  doc["message"] = "Rigctl frequency set";
+  String json;
+  serializeJson(doc, json);
+  server.send(200, "application/json; charset=UTF-8", json);
 }
 
 void setRigMode(String rigmode) {
@@ -669,8 +896,13 @@ void setRigMode(String rigmode) {
 }
 
 void httpSetRigMode(String value) {
-  server.send(200, "text/html; charset=UTF-8", value);
   setRigMode(value);
+  StaticJsonDocument<256> doc;
+  doc["ok"] = true;
+  doc["message"] = "Rig mode set";
+  String json;
+  serializeJson(doc, json);
+  server.send(200, "application/json; charset=UTF-8", json);
 }
 
 void setRigctlMode(String mode) {
@@ -681,8 +913,13 @@ void setRigctlMode(String mode) {
 }
 
 void httpSetRigctlMode(String value) {
-  server.send(200, "text/html; charset=UTF-8", value);
   setRigctlMode(value);
+  StaticJsonDocument<256> doc;
+  doc["ok"] = true;
+  doc["message"] = "Rigctl mode set";
+  String json;
+  serializeJson(doc, json);
+  server.send(200, "application/json; charset=UTF-8", json);
 }
 
 void setHybrid(String enable) {
@@ -715,181 +952,36 @@ void setRigctlPtt(String ptt) {
 }
 
 void httpSetRigctlPtt(String value) {
-  server.send(200, "text/html; charset=UTF-8", value);
   setRigctlPtt(value);
+  StaticJsonDocument<256> doc;
+  doc["ok"] = true;
+  doc["message"] = "Rigctl PTT set";
+  String json;
+  serializeJson(doc, json);
+  server.send(200, "application/json; charset=UTF-8", json);
+}
+
+bool sendWebFile(const char* path, const char* contentType, const char* cacheControl = nullptr) {
+  File file = LittleFS.open(path, "r");
+  if (!file) {
+    return false;
+  }
+  if (cacheControl != nullptr) {
+    server.sendHeader("Cache-Control", cacheControl);
+  }
+  server.streamFile(file, contentType);
+  file.close();
+  return true;
 }
 
 void handleRoot() {
-  String message = "<html><head><title>XPA125B</title></head><body>";
-  message += "<script>";
-  message += "var xhr = new XMLHttpRequest();";
-  message += "function mouseDown() {";
-  message += "document.getElementById('ptt').value = 'PTT TX';";
-  message += "xhr.open('POST', '/setrigctlptt', true);";
-  message += "xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');";
-  message += "xhr.send('ptt=1');";
-  message += "}";
-  message += "function mouseUp() {";
-  message += "document.getElementById('ptt').value = 'PTT RX';";
-  message += "xhr.open('POST', '/setrigctlptt', true);";
-  message += "xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');";
-  message += "xhr.send('ptt=0');";
-  message += "}";
-  message += "</script>";
-  message += "Xiegu XPA125B Controller</br></br>";
-  message += "<form action='/setmode' method='post' target='response'>";
-  message += "<select name='mode'>";
-  message += "<option value='rigctl'>Rigctl</option>";
-  message += "<option value='yaesu'>Yaesu</option>";
-  message += "<option value='yaesu817'>Yaesu 817/818</option>";
-  message += "<option value='icom'>Icom</option>";
-  message += "<option value='sunsdr'>SunSDR</option>";
-  message += "<option value='elecraft'>Elecraft</option>";
-  message += "<option value='hermes'>Hermes-Lite</option>";
-  message += "<option value='serial'>Serial</option>";
-  message += "<option value='http'>HTTP</option>";
-  message += "<option value='mqtt'>MQTT</option>";
-  message += "<option value='none'>None</option>";
-  message += "</select>";
-  message += "<button name='mode'>Set Mode</button>";
-  message += "</form>";
-  message += "<form action='/setband' method='post' target='response'>";
-  message += "<select name='band'>";
-  message += "<option value='160'>160m</option>";
-  message += "<option value='80'>80m</option>";
-  message += "<option value='60'>60m</option>";
-  message += "<option value='40'>40m</option>";
-  message += "<option value='30'>30m</option>";
-  message += "<option value='20'>20m</option>";
-  message += "<option value='17'>17m</option>";
-  message += "<option value='15'>15m</option>";
-  message += "<option value='12'>12m</option>";
-  message += "<option value='11'>11m</option>";
-  message += "<option value='10'>10m</option>";
-  message += "</select>";
-  message += "<button name='band'>Set Band</button>";
-  message += "</form>";
-  message += "<form action='/setmqtt' method='post' target='response'>";
-  message += "<button name='mqtt' value='enable'>Enable MQTT</button>";
-  message += "</form>";
-  message += "<form action='/setmqtt' method='post' target='response'>";
-  message += "<button name='mqtt' value='disable'>Disable MQTT</button>";
-  message += "</form>";
-  message += "<form action='/sethybrid' method='post' target='response'>";
-  message += "<button name='hybrid' value='true'>Enable Hybrid</button>";
-  message += "</form>";
-  message += "<form action='/sethybrid' method='post' target='response'>";
-  message += "<button name='hybrid' value='false'>Disable Hybrid</button>";
-  message += "</form>";
-  message += "Rigctl Server Settings:</br></br>";
-  message += "<form action='/setrigctl' method='post' target='response'>";
-  message += "<input type='text' size='15' maxlength='50' name='address' value='";
-  message += getRigctlAddress();
-  message += "'>";
-  message += "<input type='text' size='5' maxlength='5' name='port' value='";
-  message += getRigctlPort();
-  message += "'>";
-  message += "<button>Set/Test</button>";
-  message += "</form>";
-  message += "<form action='/setrigctlmode' method='post' target='response'>";
-  message += "<select name='mode'>";
-  message += "<option value='USB'>USB</option>";
-  message += "<option value='LSB'>LSB</option>";
-  message += "<option value='FM'>FM</option>";
-  message += "<option value='AM'>AM</option>";
-  message += "<option value='DigiU'>DigiU</option>";
-  message += "<option value='FT8'>FT8</option>";
-  message += "</select>";
-  message += "<button name='mode'>Rigctl Mode</button>";
-  message += "</form>";
-  message += "<form action='/setrigctlfreq' method='post' target='response'>";
-  message += "<input type='text' size='10' maxlength='10' name='freq' value='";
-  message += frequency;
-  message += "'>";
-  message += "<button name='freq'>Rigctl Frequency</button>";
-  message += "</form>";
-  message +="<input id='ptt' type='button' value='PTT RX' onmouseup='mouseUp();' onmousedown='mouseDown();'></br></br>";
-  message += "Last Response: ";
-  message += "<iframe name='response' id='response' scrolling='no' frameBorder='0' width=400 height=25></iframe></br>";
-  message += "Current State: ";
-  message += "<iframe src='/status' scrolling='no' frameBorder='0' width=1000 height=25></iframe>";
-  message += "</br></br>";
-  message += "Valid serial commands (115200 baud):</br></br>";
-  message += "serialonly [true|false] (disables yaesu and wifi entirely)</br>";
-  message += "sethybrid [true|false]</br>";
-  message += "setmode [yaesu|yaesu817|icom|sunsdr|elecraft|hermes|serial|http|mqtt|rigctl|none]</br>";
-  message += "setstate [rx|tx]</br>";
-  message += "setband [160|80|60|40|30|20|17|15|12|11|10]</br>";
-  message += "setfreq [frequency in Hz]</br>";
-  message += "setrigmode mode=[rigmode] (USB/FM etc)</br>";
-  message += "setmqtt [enable|disable]</br>";
-  message += "setrigctl [address] [port]</br>";
-  message += "setrigctlfreq freq=[frequency in Hz] (rigctl only)</br>";
-  message += "setrigctlmode mode=[mode] ('mode' depends on radio - rigctl only)</br>";
-  message += "setrigctlptt ptt=[0|1] (rigctl only)</br></br>";
-  message += "Valid HTTP POST paths:</br></br>";
-  message += "/sethybrid [true|false]</br>";
-  message += "/setmode mode=[yaesu|yaesu817|icom|sunsdr|elecraft|hermes|serial|http|mqtt|rigctl|none]</br>";
-  message += "/setstate state=[rx|tx]</br>";
-  message += "/setband band=[160|80|60|40|30|20|17|15|12|11|10]</br>";
-  message += "/setfreq freq=[frequency in Hz]</br>";
-  message += "/setrigmode mode=[rigmode] (USB/FM etc)</br>";
-  message += "/setmqtt mqtt=[enable|disable] (only available via http)</br>";
-  message += "/setrigctl address=[rigctl IP address] port=[rigctl port] (http only)</br>";
-  message += "/setrigctlfreq freq=[frequency in Hz] (rigctl only)</br>";
-  message += "/setrigctlmode mode=[mode] ('mode' depends on radio - rigctl only)</br>";
-  message += "/setrigctlptt ptt=[0|1] (rigctl only)</br></br>";
-  message += "Valid HTTP GET paths:</br></br>";
-  message += "<a href='/time'>/time</a> (show controller time)</br>";
-  message += "<a href='/hybrid'>/hybrid</a> (show hybrid mode)</br>";
-  message += "<a href='/mode'>/mode</a> (show current mode)</br>";
-  message += "<a href='/state'>/state</a> (show current state)</br>";
-  message += "<a href='/band'>/band</a> (show current band)</br>";
-  message += "<a href='/frequency'>/frequency</a> (show current frequency - must have been set)</br>";
-  message += "<a href='/txtime'>/txtime</a> (show tx time in seconds)</br>";
-  message += "<a href='/txblocktimer'>/txblocktimer</a> (show tx countdown block timer in seconds)</br>";
-  message += "<a href='/network'>/network</a> (show network details)</br>";
-  message += "<a href='/mqtt'>/mqtt</a> (show if mqtt is enabled - only available via http)</br>";
-  message += "<a href='/rigctl'>/rigctl</a> (show rigctl server and performs connection test - only available via http)</br>";
-  message += "<a href='/rigmode'>/rigmode</a> (show mode the radio is set to (FM, USB etc)</br>";
-  message += "<a href='/status'>/status</a> (show status summary in HTML - only available via http)</br></br>";
-  message += "MQTT topic prefix is 'xpa125b' followed by the same paths as above (where the message is the values in [])</br></br>";
-  message += "Examples: (Note: mDNS should be xpa125b.local)</br></br>";
-  message += "curl -s -d 'mode=http' http://";
-  message += WiFi.localIP().toString().c_str();
-  message += "/setmode</br>";
-  message += "curl -s http://";
-  message += WiFi.localIP().toString().c_str();
-  message += "/txtime</br>";  
-  message += "mosquitto_pub -h hostname -u username -P password -t xpa125b/setmode -m http</br>";
-  message += "mosquitto_sub -h hostname -u username -P password -t xpa125b/txtime</br></br>";
-  message += "When serialonly is enabled neither http/mqtt (wifi is disabled) nor yaesu can be used</br>";
-  message += "You can always use 'setmode' with serial/http/mqtt reguardless of current mode except when serialonly is enabled, in which case it only works via serial</br>";
-  message += "In yaesu mode only the Yaesu band data is used for band selection and rx/tx is only via the control cable</br>";
-  message += "In yaesu817 mode only the Yaesu standard voltage is used for band selection and rx/tx is only via the control cable</br>";
-  message += "In icom mode only a Bluetooth attached Icom radio is used for band selection and rx/tx is only via the control cable</br>";
-  message += "In sunsdr mode only the band data is used for band selection and rx/tx is only via the control cable</br>";
-  message += "In elecraft mode we only accept band/freq selection and rx/tx via the serial port on the radio</br>";
-  message += "In serial mode we only accept band/freq selection and rx/tx via serial</br>";
-  message += "In mqtt mode we only accept band/freq selection and rx/tx via mqtt messages</br>";
-  message += "In http mode we only accept band/freq selection and rx/tx via http messages</br>";
-  message += "In rigctl mode we only accept band/freq selection and rx/tx via rigctl. You can control the rig in this mode via http/mqtt/serial. Server connection must succeed for this mode to activate.</br>";
-  message += "In none mode then no control is possible</br></br>";
-  message += "If 'hybrid' is set to true in the config then the control cable will be used for PTT in every mode</br></br>";
-  message += "Example rigctld run command (TS-2000 has ID 2014):</br></br>";
-  message += "rigctld.exe -r COM18 -m 2014 -s 57600 -t 51111</br></br>";
-  message += "If MQTT is disabled and the mode is changed to MQTT then it will be automatically enabled</br></br>";
-  message += "If TX time exceeds ";
-  message += tx_limit;
-  message += " seconds then TX will be blocked for ";
-  message += tx_block_time;
-  message += " seconds. After the block releases you must send another TX event to start again - this includes yaesu (i.e. release PTT).</br></br>";
-  message += "</body></html>";
-  server.send(200, "text/html; charset=UTF-8", message);
+  if (!sendWebFile("/web/index.html", "text/html; charset=UTF-8", "no-store, no-cache, must-revalidate")) {
+    server.send(500, "text/plain; charset=UTF-8", "Missing /web/index.html in LittleFS");
+  }
 }
 
 void getStatus() {
-  String message = "<html><head><meta http-equiv='refresh' content='1'></head><body>";
+  String message = "<div>";
   message += "Time: ";
   message += timeClient.getFormattedTime();
   message += "&nbsp Mode: ";
@@ -910,7 +1002,7 @@ void getStatus() {
   message += mqtt_enabled ? "enabled" : "disabled";
   message += "&nbsp Hybrid: ";
   message += hybrid ? "true" : "false";
-  message += "</body></html>";
+  message += "</div>";
   server.send(200, "text/html; charset=UTF-8", message);
 }
 
@@ -946,18 +1038,28 @@ void getTxBlockTimer() {
 }
 
 void setMode(String value) {
+   last_mode_result_ok = true;
+   last_mode_result_message = "Mode unchanged";
    curMode = value;
    if (curMode != previousMode) {
     if ((value == "rigctl") && (!testRigctlServer())) {
+      last_mode_result_ok = false;
+      last_mode_result_message = "Failed to set mode: rigctl server test failed";
       return;
     }
     if (((value == "sunsdr") || (value == "yaesu")) && (!setupBandData())) {
+      last_mode_result_ok = false;
+      last_mode_result_message = "Failed to set mode: band data setup failed";
       return;
     }
     if ((value == "elecraft") && (!setupMAX3232())) {
+      last_mode_result_ok = false;
+      last_mode_result_message = "Failed to set mode: MAX3232 setup failed";
       return;
     }
     if ((value == "hermes") && (!setupHermes())) {
+      last_mode_result_ok = false;
+      last_mode_result_message = "Failed to set mode: Hermes setup failed";
       return;
     }
     mode = value;
@@ -977,6 +1079,8 @@ void setMode(String value) {
       setMQTT("enable");
     }
     previousMode = value;
+    last_mode_result_ok = true;
+    last_mode_result_message = "Mode set";
   }
 }
 
@@ -988,19 +1092,19 @@ void setBand(String band) {
     band.toCharArray(bandChar, band_len);
 
     // a PWM value of 255 shuld be full cycle, therefore, 3V3. However, because we have an RC filter in the controller to prevent oscillation, this reduces the final outputted voltage seen by the amp.
-    // voltages as per the docs (Mhz | mV):
+    // voltages as per the docs (Mhz | mV), adjusted for filter voltage drop to match design spec:
 
-    // 1.8 | 230
-    // 3.8 | 460
-    // 5.0 | 690
-    // 7.0 | 920
-    // 10.0 | 1150
-    // 14.0 | 1380
-    // 18.0 | 1610
-    // 21.0 | 1840
-    // 24.0 | 2070
-    // 28.0 | 2300
-    // 50.0 | 2350
+    // 1.8 | 230 (target output)
+    // 3.8 | 460 (target output)
+    // 5.0 | 690 (target output)
+    // 7.0 | 920 (target output)
+    // 10.0 | 1150 (target output)
+    // 14.0 | 1380 (target output)
+    // 18.0 | 1610 (target output)
+    // 21.0 | 1840 (target output)
+    // 24.0 | 2070 (target output)
+    // 28.0 | 2300 (target output)
+    // 50.0 | 2350 (target output)
 
     // given full PWM cycle is triggering the 10m/28MHz band and not the 6m band we know that the max voltage with the filter in place limits us to around 2300mV and we will never be able to
     // enable the 6m band with the current design. Not really an issue as this amp is intended to be used with the hermes lite which can't do 6m anyway.
@@ -1010,66 +1114,79 @@ void setBand(String band) {
 
     switch (bandInt) {
       case 160:
+        voltage_value = 230;
         pwm_value = 5;
         yaesu_pwm_value = 8;
         hr_band = 10;
         break;
       case 80:
+        voltage_value = 460;
         pwm_value = 40;
         yaesu_pwm_value = 30;
         hr_band = 9;
         break;
       case 60:
+        voltage_value = 690;
         pwm_value = 70;
         yaesu_pwm_value = 80;
         hr_band = 8;
         break;
       case 40:
+        voltage_value = 920;
         pwm_value = 95;
         yaesu_pwm_value = 80;
         hr_band = 7;
         break;
       case 30:
+        voltage_value = 1150;
         pwm_value = 120;
         yaesu_pwm_value = 100;
         hr_band = 6;
         break;
       case 20:
+        voltage_value = 1380;
         pwm_value = 150;
         yaesu_pwm_value = 130;
         hr_band = 5;
         break;
       case 17:
+        voltage_value = 1610;
         pwm_value = 180;
         yaesu_pwm_value = 200;
         hr_band = 4;
         break;
       case 15:
+        voltage_value = 1840;
         pwm_value = 210;
         yaesu_pwm_value = 210;
         hr_band = 3;
         break;
       case 12:
+        voltage_value = 2070;
         pwm_value = 230;
         yaesu_pwm_value = 230;
         hr_band = 2;
         break;
       case 11:
+        voltage_value = 2300;
         pwm_value = 255;
         yaesu_pwm_value = 230;
         hr_band = 1;
         break;
       case 10:
+        voltage_value = 2300;
         pwm_value = 255;
         yaesu_pwm_value = 230;
         hr_band = 1;
         break;
       case 6:
+        voltage_value = 2750;
         pwm_value = 255;
         yaesu_pwm_value = 255;
         hr_band = 0;
         break;
       default:
+        voltage_value = 0;
         pwm_value = 0;
         yaesu_pwm_value = 0;
         hr_band = 11;
@@ -1077,10 +1194,18 @@ void setBand(String band) {
     }
 
     if (amplifier == "xpa125b") {
+#if defined(ESP32) && HAS_INTERNAL_DAC
+      updateDacVoltage((float)voltage_value / 1000.0f);
+#else
       analogWrite(band_pin, pwm_value);
+#endif
     } else if (amplifier == "minipa50") {
+    #if defined(ESP32) && HAS_INTERNAL_DAC
+      updateDacVoltage((float)voltage_value / 1000.0f);
+    #else
       analogWrite(band_pin, yaesu_pwm_value);
-    } else if (amplifier = "hardrock50") {
+    #endif
+    } else if (amplifier == "hardrock50") {
       if (hr_band != prev_hr_band) {
         sprintf(ser_buffer, "HRBN%u;\n", hr_band);
         MAX3232.write(ser_buffer);
@@ -1137,15 +1262,16 @@ void setBandVoltage(int voltage) {
 }
 
 
-bool regexMatch(char* value, char* regex) {
+bool regexMatch(const char* value, const char* regex) {
   MatchState ms;
-  ms.Target(value);
+  String mutableValue = String(value);
+  const size_t valueLength = mutableValue.length() + 1;
+  char* targetBuffer = new char[valueLength];
+  mutableValue.toCharArray(targetBuffer, valueLength);
+  ms.Target(targetBuffer);
   int result = ms.Match(regex);
-  if(result>0){
-    return true;
-  } else {
-    return false;
-  }
+  delete[] targetBuffer;
+  return result > 0;
 }
 
 void setFreq(String freq) {
@@ -1235,7 +1361,7 @@ void setState(String state) {
 void setMQTT(String value) {
   if (value == "enable") {
     mqtt_enabled = true;
-    mqttConnect;
+    mqttConnect();
     serialPrintTime();
     serialPrintln("MQTT enabled");
   } else if (value == "disable") {
@@ -1246,45 +1372,88 @@ void setMQTT(String value) {
   }
 }
 
+void getMQTTConfig() {
+  StaticJsonDocument<512> doc;
+  doc["mqtt_enabled"] = mqtt_enabled;
+  doc["mqtt_server"] = mqttserver;
+  doc["mqtt_user"] = mqttuser;
+  doc["mqtt_pass"] = mqttpass;
+  String json;
+  serializeJson(doc, json);
+  server.send(200, "application/json; charset=UTF-8", json);
+}
+
+void setMQTTConfig(String serverName, String username, String password, String enabled) {
+  serverName.toCharArray(mqttserver, MQTT_FIELD_LEN);
+  username.toCharArray(mqttuser, MQTT_FIELD_LEN);
+  password.toCharArray(mqttpass, MQTT_FIELD_LEN);
+  setMQTT(enabled == "enable" ? "enable" : "disable");
+  saveConfig();
+}
+
+void sendApiResult(bool ok, String message, int statusCode = 200) {
+  StaticJsonDocument<256> doc;
+  doc["ok"] = ok;
+  doc["message"] = message;
+  String json;
+  serializeJson(doc, json);
+  server.send(statusCode, "application/json; charset=UTF-8", json);
+}
+
+void httpSetMQTTConfig(String serverName, String username, String password, String enabled) {
+  setMQTTConfig(serverName, username, password, enabled);
+  sendApiResult(true, "MQTT config updated");
+}
+
 void httpSetMode(String value) {
-  server.send(200, "text/html; charset=UTF-8", value);
   setMode(value);
+  if (last_mode_result_ok) {
+    sendApiResult(true, last_mode_result_message);
+  } else {
+    sendApiResult(false, last_mode_result_message, 400);
+  }
 }
 
 void httpSetHybrid(String value) {
-  server.send(200, "text/html; charset=UTF-8", value);
   setHybrid(value);
+  sendApiResult(true, "Hybrid set");
 }
 
 void httpSetBand(String band) {
-      server.send(200, "text/html; charset=UTF-8", band);
       setBand(band);
+      sendApiResult(true, "Band set");
 }
 
 void httpSetFreq(String freq) {
-      server.send(200, "text/html; charset=UTF-8", freq);
       setFreq(freq);
+      sendApiResult(true, "Frequency set");
 }
 
 void httpSetMQTT(String value) {
-  server.send(200, "text/html; charset=UTF-8", value);
   setMQTT(value);
+  sendApiResult(true, "MQTT setting updated");
 }
 
 void wifi(String state) {
-  if ((state == "enable") && (WiFi.status() != WL_CONNECTED)) {
-    WiFi.mode(WIFI_STA);
-    WiFi.hostname("xpa125b");
-    WiFi.begin(ssid, password);
-    int count = 0;
-    serialPrintTime();
-    while ((WiFi.status() != WL_CONNECTED) && (count < 20)) {
-      delay(500);
-      serialPrint(".");
-      count++;
+  if (state == "enable") {
+    if ((WiFi.status() != WL_CONNECTED) && (wifi_attempted_connect == false)) {
+      WiFi.mode(WIFI_STA);
+      WiFi.hostname("xpa125b");
+#if defined(ESP32)
+      wifiManager.setHostname("xpa125b");
+#endif
+      serialPrintTime();
+      serialPrintln("Starting WiFiManager auto connect");
+      wifi_attempted_connect = true;
+      if (!wifiManager.autoConnect()) {
+        serialPrintTime();
+        serialPrintln("WiFiManager failed to connect");
+      }
+    } else if (WiFi.status() != WL_CONNECTED) {
+      WiFi.reconnect();
     }
-    if (WiFi.status() == WL_CONNECTED) {
-      serialPrintln("");
+
+    if ((WiFi.status() == WL_CONNECTED) && (wifi_services_started == false)) {
       serialPrintTime();
       serialPrint("Connected to ");
       serialPrintln(WiFi.SSID());
@@ -1310,14 +1479,27 @@ void wifi(String state) {
       timeClient.begin();
       serialPrintTime();
       serialPrintln("NTP client started");
+#if defined(ESP32)
+      if (ota_server_started == false) {
+        otaUpdater.setup(&otaServer, "/update", OTA_USER, OTA_PASSWORD);
+        otaServer.begin();
+        ota_server_started = true;
+        serialPrintTime();
+        serialPrint("OTA ready at http://");
+        serialPrint(WiFi.localIP());
+        serialPrintln(":8080/update");
+      }
+#endif
       mqttConnect();
-    } else {
-      serialPrintln("");
-      serialPrintTime();
-      serialPrintln("WiFi failed to connect");
+      wifi_services_started = true;
     }
-  } else if ((state == "disable") && (WiFi.status() != WL_DISCONNECTED)) {
-    WiFi.mode(WIFI_OFF);
+  } else if (state == "disable") {
+    if (wifi_attempted_connect || wifi_services_started) {
+      WiFi.disconnect(true);
+      WiFi.mode(WIFI_OFF);
+    }
+    wifi_attempted_connect = false;
+    wifi_services_started = false;
     serialPrintTime();
     serialPrintln("WiFi disabled");
   }
@@ -1349,14 +1531,14 @@ void serialPrintln(String message) {
     Serial.println(message);
   }
 }
-void serialPrint(char* message) {
+void serialPrint(const char* message) {
   if (use_bluetooth_serial == true) {
     BTserial.print(message);
   } else {
     Serial.print(message);
   }
 }
-void serialPrintln(char* message) {
+void serialPrintln(const char* message) {
   if (use_bluetooth_serial == true) {
     BTserial.println(message);
   } else {
@@ -1405,14 +1587,14 @@ void serialPrintln(byte message) {
     Serial.println(message);
   }
 }
-void serialPrint(IPAddress message) {
+void serialPrint(const IPAddress& message) {
   if (use_bluetooth_serial == true) {
     BTserial.print(message);
   } else {
     Serial.print(message);
   }
 }
-void serialPrintln(IPAddress message) {
+void serialPrintln(const IPAddress& message) {
   if (use_bluetooth_serial == true) {
     BTserial.println(message);
   } else {
@@ -1501,6 +1683,23 @@ void setup(void) {
   if (!loadConfig()) {
     serialPrintTime();
     serialPrintln("Failed to load config");
+    serialPrintTime();
+    serialPrintln("Attempting to create default config");
+
+    if (saveConfig()) {
+      serialPrintTime();
+      serialPrintln("Default config saved");
+      if (loadConfig()) {
+        serialPrintTime();
+        serialPrintln("Config loaded");
+      } else {
+        serialPrintTime();
+        serialPrintln("Config still failed to load after creating defaults");
+      }
+    } else {
+      serialPrintTime();
+      serialPrintln("Failed to save default config");
+    }
   } else {
     serialPrintTime();
     serialPrintln("Config loaded");
@@ -1522,20 +1721,30 @@ void setup(void) {
   }
 
   setupAmplifier(amplifier);
-  
-  // set to band 0 and freq 0 by default
-  setBand("0");
-  setFreq("0");
-
-  String default_hybrid = hybrid ? "true" : "false";
-  setHybrid(default_hybrid);
 
   pinMode(band_pin, OUTPUT);
   pinMode(ptt_pin, OUTPUT);
   pinMode(tx_pin, INPUT);
   pinMode(yaesu_band_pin, INPUT);
   
+  // Initialize relay pins
+  for (int i = 0; i < 4; i++) {
+    pinMode(relayPins[i], OUTPUT);
+    digitalWrite(relayPins[i], HIGH);
+  }
+  
+#if defined(ESP32)
+  // ESP32 uses DAC output on GPIO25 for band voltage control.
+#else
   analogWriteFreq(30000);
+#endif
+
+  // set to band 0 and freq 0 by default
+  setBand("0");
+  setFreq("0");
+
+  String default_hybrid = hybrid ? "true" : "false";
+  setHybrid(default_hybrid);
 
   if (mqtt_enabled == true) {
     if (pubsubClient.connected()) pubsubClient.subscribe("xpa125b/#");
@@ -1556,6 +1765,18 @@ void setup(void) {
   attachInterrupt(digitalPinToInterrupt(tx_pin), handleTX, CHANGE);
 
   server.on("/", handleRoot);
+
+  server.on("/web/s/pico.min.css", []() {
+    if (!sendWebFile("/web/s/pico.min.css", "text/css; charset=UTF-8", "public, max-age=31536000, immutable")) {
+      server.send(404, "text/plain; charset=UTF-8", "Missing /web/s/pico.min.css");
+    }
+  });
+
+  server.on("/web/s/_hyperscript.min.js", []() {
+    if (!sendWebFile("/web/s/_hyperscript.min.js", "application/javascript; charset=UTF-8", "public, max-age=31536000, immutable")) {
+      server.send(404, "text/plain; charset=UTF-8", "Missing /web/s/_hyperscript.min.js");
+    }
+  });
 
   server.on("/config", []() {
        server.send(200, "application/json; charset=UTF-8",  getConfig());
@@ -1587,6 +1808,21 @@ void setup(void) {
         getFrequency();
   });
 
+  server.on("/dacconfig", []() {
+    if (server.hasArg("noise_reduction")) {
+      dac_noise_reduction = server.arg("noise_reduction") == "true";
+    }
+    if (server.hasArg("wifi_delay")) {
+      wifi_noise_delay = server.arg("wifi_delay").toInt();
+    }
+    StaticJsonDocument<256> doc;
+    doc["dac_noise_reduction"] = dac_noise_reduction;
+    doc["wifi_noise_delay"] = wifi_noise_delay;
+    String json;
+    serializeJson(doc, json);
+    server.send(200, "application/json; charset=UTF-8", json);
+  });
+
   server.on("/txtime", []() {
         getTxTime();
   });
@@ -1599,6 +1835,10 @@ void setup(void) {
        String value = (mqtt_enabled ? "enabled" : "disabled");
        server.send(200, "text/html; charset=UTF-8", value);
   });
+
+    server.on("/mqttconfig", [] () {
+      getMQTTConfig();
+    });
 
   server.on("/time", [] () {
        String value = timeClient.getFormattedTime();
@@ -1614,129 +1854,179 @@ void setup(void) {
   });
 
   server.on("/setmode", []() {
-    if ((server.method() == HTTP_POST) && (server.argName(0) == "mode")) {
-       httpSetMode(server.arg(0)); 
+    if ((server.method() == HTTP_POST || server.method() == HTTP_GET) && server.hasArg("mode")) {
+       httpSetMode(server.arg("mode"));
     } else {
-      server.send(405, "text/html; charset=UTF-8", "Must send a POST with argument 'mode' and a value");
+      sendApiResult(false, "Must send mode argument with a value", 405);
     }
   });
 
   server.on("/sethybrid", []() {
-    if ((server.method() == HTTP_POST) && (server.argName(0) == "hybrid")) {
-      httpSetHybrid(server.arg(0)); 
+    if ((server.method() == HTTP_POST || server.method() == HTTP_GET) && server.hasArg("hybrid")) {
+      httpSetHybrid(server.arg("hybrid"));
     } else {
-      server.send(405, "text/html; charset=UTF-8", "Must send a POST with argument 'hybrid' and a value");
+      sendApiResult(false, "Must send hybrid argument with a value", 405);
     }
   });
   
   server.on("/setstate", []() {
     if ((mode == "http") && (hybrid == false)) {
-      if ((server.method() == HTTP_POST) && (server.argName(0) == "state")) {
-        String state = server.arg(0);
+      if ((server.method() == HTTP_POST || server.method() == HTTP_GET) && server.hasArg("state")) {
+        String state = server.arg("state");
         setState(state);
-        server.send(200, "text/html; charset=UTF-8", state);
+        sendApiResult(true, "State set");
       } else {
-        server.send(405, "text/html; charset=UTF-8", "Must send a POST with argument 'state' and a value");
+        sendApiResult(false, "Must send state argument with a value", 405);
       }
     } else {
-      server.send(403, "text/html; charset=UTF-8", "HTTP control disabled or hybrid is enabled");
+      sendApiResult(false, "HTTP control disabled or hybrid is enabled", 403);
     }
   });
   
   server.on("/setband", []() {
-    if (mode == "http") {
-     if ((server.method() == HTTP_POST) && (server.argName(0) == "band")) {
-       String band = server.arg(0);
-       httpSetBand(band);
-     } else {
-        server.send(405, "text/html; charset=UTF-8", "Must send a POST with argument 'band' and a value");
-     }
+    if ((server.method() == HTTP_POST || server.method() == HTTP_GET) && server.hasArg("band")) {
+      String band = server.arg("band");
+      httpSetBand(band);
     } else {
-      server.send(403, "text/html; charset=UTF-8", "HTTP control disabled");
+      sendApiResult(false, "Must send band argument with a value", 405);
     }
   });
 
   server.on("/setfreq", []() {
     if (mode == "http") {
-     if ((server.method() == HTTP_POST) && (server.argName(0) == "freq")) {
-       String freq = server.arg(0);
+     if ((server.method() == HTTP_POST || server.method() == HTTP_GET) && server.hasArg("freq")) {
+       String freq = server.arg("freq");
        httpSetFreq(freq);
      } else {
-        server.send(405, "text/html; charset=UTF-8", "Must send a POST with argument 'freq' and a value");
+        sendApiResult(false, "Must send freq argument with a value", 405);
      }
     } else {
-      server.send(403, "text/html; charset=UTF-8", "HTTP control disabled");
+      sendApiResult(false, "HTTP control disabled", 403);
     }
   });
 
   server.on("/setrigmode", []() {
     if (mode == "http") {
-     if ((server.method() == HTTP_POST) && (server.argName(0) == "mode")) {
-       String rigmode = server.arg(0);
+     if ((server.method() == HTTP_POST || server.method() == HTTP_GET) && server.hasArg("mode")) {
+       String rigmode = server.arg("mode");
        httpSetRigMode(rigmode);
      } else {
-        server.send(405, "text/html; charset=UTF-8", "Must send a POST with argument 'mode' and a value");
+        sendApiResult(false, "Must send mode argument with a value", 405);
      }
     } else {
-      server.send(403, "text/html; charset=UTF-8", "HTTP control disabled");
+      sendApiResult(false, "HTTP control disabled", 403);
     }
   });
 
   server.on("/setmqtt", []() {
-    if ((server.method() == HTTP_POST) && (server.argName(0) == "mqtt")) {
-       httpSetMQTT(server.arg(0));
+    if ((server.method() == HTTP_POST || server.method() == HTTP_GET) && server.hasArg("mqtt")) {
+       httpSetMQTT(server.arg("mqtt"));
      } else {
-        server.send(405, "text/html; charset=UTF-8", "Must send a POST with argument 'mqtt' and a value");
+        sendApiResult(false, "Must send mqtt argument with a value", 405);
      }
   });
 
+  server.on("/setmqttconfig", []() {
+    if (!(server.method() == HTTP_POST || server.method() == HTTP_GET)) {
+      sendApiResult(false, "Must send a GET or POST", 405);
+      return;
+    }
+
+    if (!server.hasArg("mqttserver") || !server.hasArg("mqttuser") || !server.hasArg("mqttpass") || !server.hasArg("mqtt")) {
+      sendApiResult(false, "Must send mqttserver, mqttuser, mqttpass and mqtt arguments with values", 405);
+      return;
+    }
+
+    httpSetMQTTConfig(server.arg("mqttserver"), server.arg("mqttuser"), server.arg("mqttpass"), server.arg("mqtt"));
+  });
+
   server.on("/setrigctl", []() {
-    if (((server.method() == HTTP_POST) && (server.argName(0) == "address") && (server.argName(1) == "port"))) {
-       setRigctlAddress(server.arg(0));
-       setRigctlPort(server.arg(1));
-       httpGetRigctlServer();
-     } else {
-        server.send(405, "text/html; charset=UTF-8", "Must send a POST with arguments 'address' and 'port' with values");
-     }
+    if ((server.method() == HTTP_POST || server.method() == HTTP_GET) && server.hasArg("address") && server.hasArg("port")) {
+      setRigctlAddress(server.arg("address"));
+      setRigctlPort(server.arg("port"));
+      bool ok = testRigctlServer();
+      String message = getRigctlServer() + " " + (ok ? "success" : "failed");
+      sendApiResult(ok, message, ok ? 200 : 400);
+    } else {
+      sendApiResult(false, "Must send address and port arguments with values", 405);
+    }
   });
 
   
   server.on("/setrigctlfreq", []() {
     if (mode == "rigctl") {
-     if ((server.method() == HTTP_POST) && (server.argName(0) == "freq")) {
-       String freq = server.arg(0);
+     if ((server.method() == HTTP_POST || server.method() == HTTP_GET) && server.hasArg("freq")) {
+       String freq = server.arg("freq");
        httpSetRigctlFreq(freq);
      } else {
-        server.send(405, "text/html; charset=UTF-8", "Must send a POST with argument 'freq' and a value");
+        sendApiResult(false, "Must send freq argument with a value", 405);
      }
     } else {
-      server.send(403, "text/html; charset=UTF-8", "rigctl is not current mode");
+      sendApiResult(false, "rigctl is not current mode", 403);
     }
   });
 
   server.on("/setrigctlmode", []() {
     if (mode == "rigctl") {
-     if ((server.method() == HTTP_POST) && (server.argName(0) == "mode")) {
-       String mode = server.arg(0);
-       httpSetRigctlMode(mode);
+     if ((server.method() == HTTP_POST || server.method() == HTTP_GET) && server.hasArg("mode")) {
+       String selectedMode = server.arg("mode");
+       httpSetRigctlMode(selectedMode);
      } else {
-        server.send(405, "text/html; charset=UTF-8", "Must send a POST with argument 'mode' and a value");
+        sendApiResult(false, "Must send mode argument with a value", 405);
      }
     } else {
-      server.send(403, "text/html; charset=UTF-8", "rigctl is not current mode");
+      sendApiResult(false, "rigctl is not current mode", 403);
     }
   });
 
   server.on("/setrigctlptt", []() {
     if (mode == "rigctl") {
-     if ((server.method() == HTTP_POST) && (server.argName(0) == "ptt")) {
-       String ptt = server.arg(0);
+     if ((server.method() == HTTP_POST || server.method() == HTTP_GET) && server.hasArg("ptt")) {
+       String ptt = server.arg("ptt");
        httpSetRigctlPtt(ptt);
      } else {
-        server.send(405, "text/html; charset=UTF-8", "Must send a POST with argument 'ptt' and a value");
+        sendApiResult(false, "Must send ptt argument with a value", 405);
      }
     } else {
-      server.send(403, "text/html; charset=UTF-8", "rigctl is not current mode");
+      sendApiResult(false, "rigctl is not current mode", 403);
+    }
+  });
+
+  server.on("/pulseRelay", []() {
+    if ((server.method() == HTTP_POST || server.method() == HTTP_GET) && server.hasArg("relay")) {
+      int relayIndex = server.arg("relay").toInt();
+      int pressTime = 400;
+
+      if (server.hasArg("time")) {
+        pressTime = server.arg("time").toInt();
+        if (pressTime <= 0) {
+          sendApiResult(false, "Invalid time value. Use time in milliseconds", 400);
+          return;
+        }
+      }
+      
+      if (relayIndex >= 0 && relayIndex < 4) {
+        const RelayButtonConfig& config = relay_button_config[relayIndex];
+
+        if (relayIndex == 3) { // Power button (relay 4, index 3)
+          if (power_state) {
+            pulseRelayAt(relayIndex, pressTime);
+            power_state = false;
+            sendApiResult(true, String(config.label) + " OFF");
+          } else {
+            pulseRelayAt(relayIndex, pressTime);
+            power_state = true;
+            sendApiResult(true, String(config.label) + " ON");
+          }
+        } else {
+          pulseRelayAt(relayIndex, pressTime);
+          sendApiResult(true, String(config.label) + " pulse");
+        }
+      } else {
+        sendApiResult(false, "Invalid relay index", 400);
+      }
+    } else {
+      sendApiResult(false, "Must send relay argument with a value", 405);
     }
   });
 
@@ -1762,18 +2052,34 @@ void loop(void) {
 
   if (wifi_enabled == true) {
     wifi("enable");
-  } else {
+  } else if (wifi_attempted_connect || wifi_services_started) {
     wifi("disable");
   }
-   
-  server.handleClient();
-  MDNS.update();
-  timeClient.update();
 
-  mqttConnect();
-  pubsubClient.loop();
+  const bool wifi_connected = (WiFi.status() == WL_CONNECTED);
 
- 
+  if (wifi_connected || wifi_services_started) {
+    server.handleClient();
+#if defined(ESP8266)
+    MDNS.update();
+#endif
+    timeClient.update();
+
+    if (mqtt_enabled && mqttServerConfigured()) {
+      mqttConnect();
+      pubsubClient.loop();
+    }
+    
+    // Add delay after WiFi operations to reduce electrical noise on DAC
+    if (dac_noise_reduction && wifi_noise_delay > 0) {
+      delay(wifi_noise_delay);
+    }
+  }
+
+#if defined(ESP32) && HAS_INTERNAL_DAC
+  // Update DAC with filtered output
+  updateDacVoltage(target_dac_voltage);
+#endif
 
   if (hc_05_program == true) {
    while (Serial.available()) {
@@ -1800,7 +2106,11 @@ void loop(void) {
 
  if ((mode == "yaesu817") && (serialonly == false)) {
     delay(10); // ADC needs time to settle between reads
-    yaesu_band_voltage = analogRead(yaesu_band_pin);
+    int raw_voltage = analogRead(yaesu_band_pin);
+    // Apply low-pass filter to ADC reading
+    filtered_yaesu_voltage = (ADC_FILTER_ALPHA * raw_voltage) + 
+                            ((1.0f - ADC_FILTER_ALPHA) * filtered_yaesu_voltage);
+    yaesu_band_voltage = (int)filtered_yaesu_voltage;
     setBandVoltage(yaesu_band_voltage);
  }
 
@@ -1826,6 +2136,11 @@ void loop(void) {
      setState(message);
    } else if ( topic == "setmode" ) {
      setMode(message);
+     if (!last_mode_result_ok && pubsubClient.connected()) {
+       char errorMessage[160];
+       last_mode_result_message.toCharArray(errorMessage, sizeof(errorMessage));
+       pubsubClient.publish("xpa125b/error", errorMessage, false);
+     }
    } else if ( topic == "sethybrid" ) {
      setHybrid(message);
    } else if ((topic == "setrigmode") && (mode == "mqtt")) {
